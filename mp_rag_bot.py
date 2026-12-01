@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""公众号轻量 RAG 机器人 v1.4.1。
+"""公众号轻量 RAG 机器人 v1.5.0。
 
 服务号（未微信认证）发文字消息 -> 微信 POST 到 /mp/callback ->
 检索 knowledge/ 里的 Markdown 作参考 -> 调用户自配的大模型综合回答 ->
@@ -47,6 +47,13 @@ v1.4 已接客服消息（配 MP_APPID / MP_APPSECRET 即开启），菜单仍�
 所以转发 5 篇是写在提示里的规则、靠信任，管理员可用 /admin/unlock
 手动提前解锁。没关注的人根本发不了消息，不存在“没关注还提问”的情况。
 
+多轮记忆（v1.5）：每个用户在内存里保留最近一轮问答（默认 30 分钟，
+SESSION_TTL_SEC 可配）。收到追问（“详细一点”“为什么”“举个例子”等
+短句）时，带着上一轮问答去调大模型，并把 token 上限放宽到
+LLM_FOLLOWUP_MAX_TOKENS（默认 500）、系统提示临时放宽字数，让它能
+真正展开，而不是把追问当独立问题。追问的回答会刷新会话（锚问题不变、
+答案更新），所以可以连环追问。重启清空，与任务缓存同一已知限制。
+
 凭证与模型只从环境变量读，绝不写进代码、README、日志。
 模型不固定：LLM_API_BASE / LLM_API_KEY / LLM_MODEL 由用户在 .env 里
 自由配置，改完 docker compose restart 即可，不用改代码、不用重新打镜像。
@@ -65,7 +72,7 @@ from flask import Flask, request
 
 from retrieval import KnowledgeIndex
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 PORT = int(os.environ.get("MP_PORT", "18790"))
 KNOWLEDGE_DIR = os.environ.get(
     "KNOWLEDGE_DIR",
@@ -162,6 +169,44 @@ CONTINUE_COMMANDS = {"继续", "继续查询", "好了吗", "好了么", "结果
 _JOB_TTL_SEC = 600  # 查询结果保留 10 分钟，过期就丢掉
 _JOBS = {}
 _JOBS_LOCK = threading.Lock()
+
+# v1.5 多轮记忆：{user_hash: {"question", "answer", "ts"}}，只存最近一轮。
+SESSION_TTL_SEC = _int_env("SESSION_TTL_SEC", 1800)
+LLM_FOLLOWUP_MAX_TOKENS = _int_env("LLM_FOLLOWUP_MAX_TOKENS", 500)
+_SESSIONS = {}
+_SESSIONS_LOCK = threading.Lock()
+
+
+def _is_followup(text):
+    """是不是追问：短句 + 追问关键词。长问题一律当新问题，避免误伤
+    （例如“为什么 TCP 要三次握手”是完整新问题，不是追问）。"""
+    t = (text or "").strip().lower().strip("。？?！!、，, ")
+    if not t or len(t) > 12:
+        return False
+    if any(k in t for k in ("详细", "展开", "具体", "通俗", "深入",
+                            "举例", "例子", "然后呢", "还有呢", "接着",
+                            "继续说", "多说点", "没懂", "没听懂")):
+        return True
+    if len(t) <= 6 and any(k in t for k in ("为什么", "为啥")):
+        return True
+    return t in {"还有", "然后", "继续讲", "讲细点", "细说"}
+
+
+def _get_session(user_hash):
+    """取该用户最近一轮问答；过期或没有返回 None。线程安全。"""
+    now = time.monotonic()
+    with _SESSIONS_LOCK:
+        s = _SESSIONS.get(user_hash)
+        if s and now - s["ts"] <= SESSION_TTL_SEC:
+            return s
+        _SESSIONS.pop(user_hash, None)
+    return None
+
+
+def _save_session(user_hash, question, answer):
+    with _SESSIONS_LOCK:
+        _SESSIONS[user_hash] = {"question": question, "answer": answer,
+                                "ts": time.monotonic()}
 
 # v1.4 新关注门禁：用量记录持久化在 JSON 文件里，重启不丢。
 # 容器里是挂载的 /data/usage.json（compose 已挂 ./data:/data），本地开发
@@ -625,8 +670,12 @@ def _llm_startup_info():
     return "auto", "auto:unknown", "models=discovery failed"
 
 
-def call_llm(question, chunks):
+def call_llm(question, chunks, history=None, max_tokens=None):
     """调 OpenAI 兼容接口。成功返回回答文本，失败抛异常（调用方兜底）。
+
+    v1.5：history=(上一轮问题, 上一轮回答) 时按追问处理——把上一轮
+    问答附在提示词里，并临时放宽系统提示的字数限制；max_tokens 可
+    按调用覆盖（追问展开用更大的上限）。
 
     chunks 可以为空：有摘录时当参考发给大模型，没摘录时大模型直接
     用通用知识回答。模型、地址、超时、token 上限全部来自环境变量。
@@ -648,6 +697,14 @@ def call_llm(question, chunks):
         user_content = f"知识库摘录（仅供参考）：\n{context}\n\n问题：{question}"
     else:
         user_content = f"问题：{question}"
+    system_content = SYSTEM_PROMPT
+    if history:
+        user_content += (
+            f"\n\n上一轮问题：{history[0]}\n上一轮回答：{history[1]}\n\n"
+            f"用户这次是追问：{question}\n"
+            "请结合上一轮问答回答这个追问；如果追问是要求更详细，"
+            "就把上一轮回答展开讲细，不要原样重复上一轮回答。")
+        system_content += "（注意：本轮是追问展开，可以讲得详细一些，控制在600字以内。）"
     candidates = []
     if LLM_MODEL:
         candidates.append(LLM_MODEL)
@@ -667,11 +724,11 @@ def call_llm(question, chunks):
         payload = {
             "model": model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_content},
                 {"role": "user", "content": user_content},
             ],
             "temperature": 0.3,
-            "max_tokens": LLM_MAX_TOKENS,
+            "max_tokens": max_tokens or LLM_MAX_TOKENS,
         }
         url = LLM_API_BASE.rstrip("/") + "/chat/completions"
         try:
@@ -778,15 +835,19 @@ def _start_job(user_hash, question, question_norm, openid=None):
     return job
 
 
-def _run_job(job, user_hash, question, chunks):
+def _run_job(job, user_hash, question, chunks, history=None,
+             max_tokens=None, anchor_question=None):
     """后台线程：调大模型，成功就缓存答案，失败/超时就缓存摘录兜底。
 
     结果只在“这个任务还是该用户的当前任务”时才算已缓存；中途用户问了
     新问题、任务被取代了，算完也丢弃（但照样置 done_event，让还在首答
     等待里的那次请求能拿到答案，而不是干等到占位超时）。
+    v1.5：任务仍有效时把这一轮问答存进多轮会话；追问任务存锚问题+
+    新答案，这样连环追问始终锚在最初的话题上。
     """
     try:
-        answer = call_llm(question, chunks)
+        answer = call_llm(question, chunks, history=history,
+                          max_tokens=max_tokens)
     except requests.exceptions.Timeout as e:
         log("异步查询超时，改用兜底：", type(e).__name__, str(e)[:200])
         answer = extractive_fallback(chunks)
@@ -797,6 +858,8 @@ def _run_job(job, user_hash, question, chunks):
         job["status"] = "done"
         job["answer"] = answer
         still_current = _JOBS.get(user_hash) is job
+    if still_current:
+        _save_session(user_hash, anchor_question or question, answer)
     job["done_event"].set()
     # v1.4 自动推送：只在慢路径推。快路径里主请求被 done_event 唤醒后
     # 直接把答案当被动回复发走，slow_path 永远不会置 True，所以不会重复推；
@@ -852,15 +915,29 @@ def answer_question(question, index, user_hash="anon", openid=None):
     if not gate_ok:
         log("新关注用户超限，拦住提问 user=", user_hash)
         return gate_msg
-    chunks = index.search(question, top_n=2)
-    log("提问 len=", len(question), "命中：",
-        ", ".join(f"{c['source']}#{c['heading']}" for c in chunks) or "无")
+    # v1.5 多轮：追问带着上一轮问答走，检索用锚问题找参考，token 放宽。
+    run_kwargs = {}
+    session = _get_session(user_hash) if _is_followup(question) else None
+    if session:
+        chunks = index.search(session["question"], top_n=2)
+        run_kwargs = {
+            "history": (session["question"], session["answer"]),
+            "max_tokens": LLM_FOLLOWUP_MAX_TOKENS,
+            "anchor_question": session["question"],
+        }
+        log("追问（多轮）user=", user_hash, "锚问题 len=",
+            len(session["question"]), "命中：",
+            ", ".join(f"{c['source']}#{c['heading']}" for c in chunks) or "无")
+    else:
+        chunks = index.search(question, top_n=2)
+        log("提问 len=", len(question), "命中：",
+            ", ".join(f"{c['source']}#{c['heading']}" for c in chunks) or "无")
     if job is not None:
         log("新问题取代旧查询 user=", user_hash)
     job = _start_job(user_hash, question, norm, openid=openid)
     thread = threading.Thread(
         target=_run_job, args=(job, user_hash, question, chunks),
-        daemon=True)
+        kwargs=run_kwargs, daemon=True)
     job["thread"] = thread
     thread.start()
     if job["done_event"].wait(timeout=_first_wait_sec()):
@@ -887,11 +964,14 @@ def health():
     with _JOBS_LOCK:
         _prune_jobs_locked()
         active_jobs = len(_JOBS)
+    with _SESSIONS_LOCK:
+        session_count = len(_SESSIONS)
     return {"status": "ok", "version": VERSION, **stats,
             "llm_mode": llm_mode, "llm_model": llm_model,
             "llm_timeout_sec": LLM_TIMEOUT_SEC,
             "llm_first_wait_sec": _first_wait_sec(),
             "llm_max_tokens": LLM_MAX_TOKENS,
+            "multiturn_sessions": session_count,
             "push_enabled": push_enabled(),
             "gating_enabled": True,
             "gated_users": _gated_users_count(),
